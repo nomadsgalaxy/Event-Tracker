@@ -1651,7 +1651,7 @@ export function EventDetailClient({
       )}
 
       {/* Readiness strip. */}
-      <ReadinessStrip ready={view.readiness.ready} blockers={view.readiness.blockers} />
+      {view.readiness && <ReadinessStrip ready={view.readiness.ready} blockers={view.readiness.blockers} />}
 
       {/* Post-event feedback ("How was your stay?") — staffed viewer, event started. Sits above the
           tabs so the bell's deep link (#feedback) always lands on it regardless of active tab. */}

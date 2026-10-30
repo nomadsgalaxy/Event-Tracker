@@ -128,7 +128,8 @@ export function assembleEventDetailView(args: AssembleArgs): EventDetailView {
   // ── Manifest (totals + per-case/loose groups reused from the shared builder) ───────────────
   const manifest = buildEventManifest(safePayload, eventId, inventory, casesById);
   const totals = manifest.totals;
-  const readiness = computeEventReadiness(safePayload, totals);
+  // Staff-only events ship no gear, so there's no pack verdict to show.
+  const readiness = safePayload?.state === 'staff_only' ? null : computeEventReadiness(safePayload, totals);
 
   // ── Booth power budget — Σ over the manifest's rows (case-routed + loose), qty-weighted ─────
   // requiresPower/powerWatts/plugType live on the ITEM; powerDrop/powerNotes on the EVENT. The

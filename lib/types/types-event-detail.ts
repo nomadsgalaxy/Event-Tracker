@@ -109,7 +109,7 @@ export interface CsvRow {
 export interface EventDetailView {
   staff: StaffCardView[];
   totals: ManifestTotals;
-  readiness: { ready: boolean; blockers: string[] };
+  readiness: { ready: boolean; blockers: string[] } | null;
   caseTiles: CaseTileView[];
   pallets: PalletView[];
   palletLooseChips: { id: string; label: string }[];
