@@ -6,7 +6,7 @@
 //   NODE_PATH=/tmp/shim MONGO_URI=mongodb://localhost:27199 MONGO_DB=pallet_test ET_SESSION_SECRET=0123456789abcdef npx tsx tools/pallet-flow-check.ts
 // (server-only is a Next build alias, so outside Next it needs that empty stand-in.)
 import assert from 'node:assert/strict';
-import { getDb } from '@/lib/db/mongo';
+import { getDb, NOT_DELETED } from '@/lib/db/mongo';
 import {
   createEvent, saveEvent, softDeleteEvent, setEventCases, setCaseSignoff, placeItemOnPallet, removeItemFromPallet, setPalletItemPacked,
   commitEventReady, markEventOnsite, commitEventClosed, signOffItemDisposition, setRowDisposition, markUnscannedMissing, eventIdForPallet,
@@ -28,6 +28,28 @@ async function main() {
   await db.dropDatabase();
   const inv = () => db.collection('inventory').find({}).toArray().then((d) => d.map((x: any) => x.payload));
   const ev = async (id: string) => (await db.collection('events').findOne({ _id: id as any }))!.payload as any;
+  // Exact stock and Condition & Loss totals, with the report built the way /reports builds it (deleted
+  // events contribute only their retained pallet losses). Bulk: "stockTotal/inStorage". Serial: "loadable/units", where loadable means in
+  // storage and not out of service. Loss: per item "damaged/missing", plus that show's closed-event shrink.
+  const totals = async (ids: string[], show: string) => {
+    const all = await inv();
+    const entries = (docs: any[]) => docs.map((d: any) => ({ id: d._id, payload: d.payload })) as any;
+    const evDocs = await db.collection('events').find(NOT_DELETED as any).toArray();
+    const deletedDocs = await db.collection('events').find({ deletedAt: { $ne: null }, 'payload.palletReturns.0': { $exists: true } }).toArray();
+    const report = buildConditionReport(all.map((p: any) => ({ id: p.id, payload: p })) as any, entries(evDocs), entries(deletedDocs));
+    const stock: Record<string, string> = {};
+    const loss: Record<string, string> = {};
+    for (const id of ids) {
+      const it = all.find((i: any) => i.id === id);
+      stock[id] = it.tracking === 'serial'
+        ? `${it.units.filter((u: any) => u.location === 'storage' && !unitIsOutOfService(u)).length}/${it.units.length}`
+        : `${it.stockTotal}/${itemInStorage(it)}`;
+      const row = report.perItem.find((r) => r.name === it.name);
+      loss[id] = `${row?.damaged ?? 0}/${row?.missing ?? 0}`;
+    }
+    const shrink = report.shrink.filter((r) => r.eventName === show);
+    return { stock, loss, shrinkUnits: shrink.reduce((n, r) => n + r.qty, 0), shrinkDollars: shrink.reduce((n, r) => n + r.dollarsLost, 0) };
+  };
 
   await db.collection('inventory').insertMany([
     { _id: 'pla', payload: { id: 'pla', name: 'PLA', kind: 'consumable', tracking: 'bulk', stockTotal: 10, weight: 1, distribution: [], flags: [] }, createdAt: now, updatedAt: now, deletedAt: null },
@@ -106,6 +128,11 @@ async function main() {
   const c1After = items.find((i: any) => i.id === 'c1');
   assert.ok(c1After.units.every((u: any) => u.location === 'storage'));
   assert.equal(itemInStorage(c1After), 2);
+  const firstClosed = await totals(['pla', 'c1'], 'Test show');
+  assert.deepEqual(firstClosed, { stock: { pla: '5/5', c1: '2/2' }, loss: { pla: '0/0', c1: '0/0' }, shrinkUnits: 0, shrinkDollars: 0 });
+  await saveEvent({ id, patch: { state: 'closed' } as any, actorEmail: actor.email, actorRole: role });
+  await commitEventClosed({ eventId: id, actor }).catch(() => {}); // a second close request either no-ops or is refused
+  assert.deepEqual(await totals(['pla', 'c1'], 'Test show'), firstClosed, 'consumed stock comes off once');
 
   // ── Review regressions ───────────────────────────────────────────────────────────────
   await db.dropDatabase();
@@ -180,19 +207,29 @@ async function main() {
     { _id: 'cord', payload: { id: 'cord', name: 'Cord', kind: 'cable', tracking: 'bulk', stockTotal: 4, distribution: [], flags: [], purchasePrice: 10 }, createdAt: now, updatedAt: now, deletedAt: null },
     { _id: 'mat', payload: { id: 'mat', name: 'Floor mat', kind: 'fixture', tracking: 'bulk', stockTotal: 3, distribution: [], flags: [] }, createdAt: now, updatedAt: now, deletedAt: null },
   ] as any);
+  const lossIds = ['cam', 'tape', 'cord', 'mat'];
+  const start = await totals(lossIds, 'seven');
+  assert.deepEqual(start, { stock: { cam: '3/3', tape: '5/5', cord: '4/4', mat: '3/3' }, loss: { cam: '0/0', tape: '0/0', cord: '0/0', mat: '0/0' }, shrinkUnits: 0, shrinkDollars: 0 });
   const e7 = await mk('seven');
   for (const unitId of ['v1', 'v2', 'v3']) await placeItemOnPallet({ eventId: e7, palletId: 'pallet-seven', itemId: 'cam', unitId, actor });
   await placeItemOnPallet({ eventId: e7, palletId: 'pallet-seven', itemId: 'tape', qty: 2, actor });
   await placeItemOnPallet({ eventId: e7, palletId: 'pallet-seven', itemId: 'cord', qty: 3, actor });
   await placeItemOnPallet({ eventId: e7, palletId: 'pallet-seven', itemId: 'mat', qty: 2, actor });
-  for (const itemId of ['cam', 'tape', 'cord', 'mat']) await setPalletItemPacked({ eventId: e7, palletId: 'pallet-seven', itemId, packed: true, actor });
+  const loaded = { ...start, stock: { cam: '0/3', tape: '5/3', cord: '4/1', mat: '3/1' } };
+  assert.deepEqual(await totals(lossIds, 'seven'), loaded, 'loading moves stock out of storage, totals unchanged');
+  for (const itemId of lossIds) await setPalletItemPacked({ eventId: e7, palletId: 'pallet-seven', itemId, packed: true, actor });
   await commitEventReady({ eventId: e7, shipping: { carrier: 'X' }, actor } as any);
+  assert.deepEqual(await totals(lossIds, 'seven'), loaded, 'shipping changes no totals');
   await markEventOnsite({ eventId: e7, actor });
   await saveEvent({ id: e7, patch: { state: 'unpacking' } as any, actorEmail: actor.email, actorRole: role });
+  assert.deepEqual(await totals(lossIds, 'seven'), loaded, 'on site / unpacking changes no totals');
   await signOffItemDisposition({ eventId: e7, itemId: 'tape', caseId: 'pallet-seven', kind: 'ok', actor });
   await signOffItemDisposition({ eventId: e7, itemId: 'cord', caseId: 'pallet-seven', kind: 'missing', actor });
   await signOffItemDisposition({ eventId: e7, itemId: 'mat', caseId: 'pallet-seven', kind: 'damaged', actor });
   await db.collection('inventory').updateOne({ _id: 'cam' as any }, { $set: { 'payload.units.0.signoff': { kind: 'ok' }, 'payload.units.1.signoff': { kind: 'damaged' }, 'payload.units.2.signoff': { kind: 'missing' } } });
+  // Signed but not closed: the losses show per item from the rows, nothing is back in storage yet,
+  // and shrink waits for the close.
+  assert.deepEqual(await totals(lossIds, 'seven'), { ...loaded, loss: { cam: '1/1', tape: '0/0', cord: '0/3', mat: '2/0' } });
   await commitEventClosed({ eventId: e7, actor });
 
   const lossState = async () => {
@@ -212,6 +249,10 @@ async function main() {
   assert.deepEqual(afterClose.mat, [1, 1], 'damaged bulk comes off stock, not back as good stock');
   assert.deepEqual(afterClose.cam, [['storage', false], ['storage', true], ['storage', true]], 'damaged + missing units stay unavailable');
   assert.deepEqual(afterClose.returns, ['cam:v2:damaged:1', 'cam:v3:missing:1', 'cord::missing:3', 'mat::damaged:2']);
+  // Exact totals after close: returned stock back once, losses off stock and on the report once.
+  // Shrink is the missing camera ($300) and 3 missing cords ($10 each).
+  const closedTotals = { stock: { cam: '1/3', tape: '5/5', cord: '1/1', mat: '1/1' }, loss: { cam: '1/1', tape: '0/0', cord: '0/3', mat: '2/0' }, shrinkUnits: 4, shrinkDollars: 330 };
+  assert.deepEqual(await totals(lossIds, 'seven'), closedTotals);
   await assert.rejects(placeItemOnPallet({ eventId: await mk('eight'), palletId: 'pallet-eight', itemId: 'cam', unitId: 'v2', actor }), /out of service/);
 
   // the report still sees the losses after the rows are gone
@@ -221,19 +262,53 @@ async function main() {
   const seven = report.shrink.filter((r) => r.eventName === 'seven');
   assert.deepEqual(seven.map((r) => `${r.itemName}:${r.qty}`).sort(), ['Camera:1', 'Cord:3']);
   assert.equal(seven.reduce((n, r) => n + r.dollarsLost, 0), 300 + 3 * 10);
-  const camRow = report.perItem.find((r) => r.name === 'Camera')!;
-  assert.equal(camRow.damaged, 1);
-  assert.equal(camRow.missing, 1);
-  assert.equal(report.perItem.find((r) => r.name === 'Floor mat')!.damaged, 2);
 
-  // closing again, reopening and closing, or deleting changes nothing and records nothing twice
+  // Closing again (state edit and close request), reopening and closing, or deleting changes nothing
+  // and records nothing twice. Reopened or deleted, the show keeps its losses on Condition & Loss.
   await saveEvent({ id: e7, patch: { state: 'closed' } as any, actorEmail: actor.email, actorRole: role });
   assert.deepEqual(await lossState(), afterClose);
+  assert.deepEqual(await totals(lossIds, 'seven'), closedTotals, 'repeat close (state edit)');
+  await commitEventClosed({ eventId: e7, actor }).catch(() => {});
+  assert.deepEqual(await lossState(), afterClose);
+  assert.deepEqual(await totals(lossIds, 'seven'), closedTotals, 'repeat close request');
   await saveEvent({ id: e7, patch: { state: 'unpacking' } as any, actorEmail: actor.email, actorRole: role });
-  await saveEvent({ id: e7, patch: { state: 'closed' } as any, actorEmail: actor.email, actorRole: role });
+  assert.deepEqual(await totals(lossIds, 'seven'), closedTotals, 'reopened keeps its losses');
+  // Its rows were released at the first close, so sign-off shows 0 of 0. Close still has to work
+  // from sign-off, not only by editing the state.
+  assert.equal(eventCanCommitClosed(await ev(e7), await inv()), true, 'a reopened show can close from sign-off');
+  await commitEventClosed({ eventId: e7, actor });
+  assert.equal((await ev(e7)).state, 'closed');
+  assert.deepEqual(await lossState(), afterClose);
+  assert.deepEqual(await totals(lossIds, 'seven'), closedTotals, 'reopen + close');
+  await softDeleteEvent({ id: e7, actorEmail: actor.email, actorRole: role });
   assert.deepEqual(await lossState(), afterClose);
   await softDeleteEvent({ id: e7, actorEmail: actor.email, actorRole: role });
   assert.deepEqual(await lossState(), afterClose);
+  assert.deepEqual(await totals(lossIds, 'seven'), closedTotals, 'deleted keeps its losses');
+
+  // Two releases at once (a double-clicked close, or close + delete) record the loss once.
+  for (const race of ['close', 'delete'] as const) {
+    await db.collection('inventory').updateOne({ _id: 'cord' as any }, { $set: { 'payload.stockTotal': 4 } });
+    const er = await mk('race-' + race);
+    await placeItemOnPallet({ eventId: er, palletId: 'pallet-race-' + race, itemId: 'cord', qty: 3, actor });
+    await setPalletItemPacked({ eventId: er, palletId: 'pallet-race-' + race, itemId: 'cord', packed: true, actor });
+    await commitEventReady({ eventId: er, shipping: { carrier: 'X' }, actor } as any);
+    await markEventOnsite({ eventId: er, actor });
+    await saveEvent({ id: er, patch: { state: 'unpacking' } as any, actorEmail: actor.email, actorRole: role });
+    await signOffItemDisposition({ eventId: er, itemId: 'cord', caseId: 'pallet-race-' + race, kind: 'missing', actor });
+    await Promise.all([
+      commitEventClosed({ eventId: er, actor }),
+      race === 'close' ? commitEventClosed({ eventId: er, actor }) : softDeleteEvent({ id: er, actorEmail: actor.email, actorRole: role }),
+    ]);
+    assert.equal((await inv()).find((i: any) => i.id === 'cord').stockTotal, 1, `racing ${race}: stock`);
+    assert.deepEqual(((await ev(er)).palletReturns ?? []).map((r: any) => `${r.itemId}:${r.kind}:${r.qty}`), ['cord:missing:3'], `racing ${race}: one record`);
+  }
+
+  // A show that never closed and has nothing to sign still can't close from sign-off.
+  const e10 = await mk('ten');
+  await saveEvent({ id: e10, patch: { state: 'unpacking' } as any, actorEmail: actor.email, actorRole: role });
+  assert.equal(eventCanCommitClosed(await ev(e10), await inv()), false, 'an empty, never-closed show stays blocked');
+  await assert.rejects(commitEventClosed({ eventId: e10, actor }), /signed off/);
 
   // ── Scan-to-pallet: a pallet works as the scan target, packing and returning ─────────────────
   await db.collection('inventory').insertMany([
