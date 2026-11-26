@@ -307,7 +307,11 @@ export function eventCanCommitClosed(
 ): boolean {
   if (!event || event.state !== 'unpacking') return false;
   const prog = eventSignoffProgress(event, items);
-  return prog.total > 0 && prog.signed === prog.total;
+  // A reopened show already settled its stock at its first close, so its rows are gone and there's
+  // nothing left to sign. Let it close again (the pallet release is idempotent). A show that never
+  // closed still needs at least one signed row.
+  if (prog.total === 0) return !!event.signoff?.closed;
+  return prog.signed === prog.total;
 }
 
 // ── The reason a sign-off can't be committed (so the UI explains WHY) ─────────────────────

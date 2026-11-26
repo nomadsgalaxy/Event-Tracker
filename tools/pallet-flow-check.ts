@@ -273,7 +273,11 @@ async function main() {
   assert.deepEqual(await totals(lossIds, 'seven'), closedTotals, 'repeat close request');
   await saveEvent({ id: e7, patch: { state: 'unpacking' } as any, actorEmail: actor.email, actorRole: role });
   assert.deepEqual(await totals(lossIds, 'seven'), closedTotals, 'reopened keeps its losses');
-  await saveEvent({ id: e7, patch: { state: 'closed' } as any, actorEmail: actor.email, actorRole: role });
+  // Its rows were released at the first close, so sign-off shows 0 of 0. Close still has to work
+  // from sign-off, not only by editing the state.
+  assert.equal(eventCanCommitClosed(await ev(e7), await inv()), true, 'a reopened show can close from sign-off');
+  await commitEventClosed({ eventId: e7, actor });
+  assert.equal((await ev(e7)).state, 'closed');
   assert.deepEqual(await lossState(), afterClose);
   assert.deepEqual(await totals(lossIds, 'seven'), closedTotals, 'reopen + close');
   await softDeleteEvent({ id: e7, actorEmail: actor.email, actorRole: role });
@@ -299,6 +303,12 @@ async function main() {
     assert.equal((await inv()).find((i: any) => i.id === 'cord').stockTotal, 1, `racing ${race}: stock`);
     assert.deepEqual(((await ev(er)).palletReturns ?? []).map((r: any) => `${r.itemId}:${r.kind}:${r.qty}`), ['cord:missing:3'], `racing ${race}: one record`);
   }
+
+  // A show that never closed and has nothing to sign still can't close from sign-off.
+  const e10 = await mk('ten');
+  await saveEvent({ id: e10, patch: { state: 'unpacking' } as any, actorEmail: actor.email, actorRole: role });
+  assert.equal(eventCanCommitClosed(await ev(e10), await inv()), false, 'an empty, never-closed show stays blocked');
+  await assert.rejects(commitEventClosed({ eventId: e10, actor }), /signed off/);
 
   // ── Scan-to-pallet: a pallet works as the scan target, packing and returning ─────────────────
   await db.collection('inventory').insertMany([
