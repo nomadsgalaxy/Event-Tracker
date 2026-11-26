@@ -1,5 +1,5 @@
 import { requireUser } from '@/lib/auth/auth';
-import { getEvents, getCases, getInventory, getUserWeightUnit } from '@/lib/db/data';
+import { getEvents, getDeletedEventsWithPalletReturns, getCases, getInventory, getUserWeightUnit } from '@/lib/db/data';
 import { activeGrantsFor } from '@/lib/auth/grants';
 import {
   buildInventoryReport,
@@ -37,12 +37,13 @@ export const dynamic = 'force-dynamic';
 
 export default async function ReportsPage() {
   const user = await requireUser();
-  const [eventDocs, caseDocs, invDocs, weightUnit, grants] = await Promise.all([
+  const [eventDocs, caseDocs, invDocs, weightUnit, grants, deletedEventDocs] = await Promise.all([
     getEvents(),
     getCases(),
     getInventory(),
     getUserWeightUnit(user.email),
     activeGrantsFor(user.email),
+    getDeletedEventsWithPalletReturns(),
   ]);
 
   const items: ItemEntry[] = invDocs.map((d) => ({ id: d._id, payload: d.payload }));
@@ -51,7 +52,7 @@ export default async function ReportsPage() {
 
   const inventory = buildInventoryReport(items);
   const eventsReport = buildEventsReport(items, events, cases);
-  const condition = buildConditionReport(items, events);
+  const condition = buildConditionReport(items, events, deletedEventDocs.map((d) => ({ id: d._id, payload: d.payload })));
   // People PII is gated per (event, staffer) inside the builder using the AUTHORITATIVE session email
   // + live role + the viewer's active grant set + the envelope event id — never a client value.
   const people = buildPeopleReport(events, user.email, user.role, grants);

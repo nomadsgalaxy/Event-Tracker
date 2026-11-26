@@ -314,7 +314,9 @@ export interface ConditionReport {
 const openFlags = (flags: ItemFlag[] | undefined): ItemFlag[] =>
   (flags ?? []).filter((f) => f && f.status === 'open');
 
-export function buildConditionReport(items: ItemEntry[], events: EventEntry[]): ConditionReport {
+// `deleted` is soft-deleted events: only their retained pallet losses are read, so deleting a show
+// doesn't erase what it lost.
+export function buildConditionReport(items: ItemEntry[], events: EventEntry[], deleted: EventEntry[] = []): ConditionReport {
   const flagCats = new Map<string, number>();
   let openFlagTotal = 0;
   const collect = (flags: ItemFlag[] | undefined) => {
@@ -325,10 +327,13 @@ export function buildConditionReport(items: ItemEntry[], events: EventEntry[]): 
     }
   };
 
-  // Pallet lines are released when their event closes, so their damaged/missing history lives on
-  // event.palletReturns instead of the item rows.
+  // Pallet lines are released when their event closes (or is deleted), so their damaged/missing
+  // history lives on event.palletReturns instead of the item rows. Those records only exist once the
+  // stock is settled, so they count whatever the event's state is now: reopened or deleted, the loss
+  // still happened.
+  const withReturns = [...events, ...deleted];
   const palletLoss = new Map<string, { damaged: number; missing: number }>();
-  for (const { payload: e } of events) {
+  for (const { payload: e } of withReturns) {
     for (const r of e.palletReturns ?? []) {
       if (r.kind !== 'damaged' && r.kind !== 'missing') continue;
       const t = palletLoss.get(r.itemId) ?? { damaged: 0, missing: 0 };
@@ -388,9 +393,7 @@ export function buildConditionReport(items: ItemEntry[], events: EventEntry[]): 
     return p != null && Number.isFinite(Number(p)) ? Number(p) : 0;
   };
   const itemById = new Map(items.map((x) => [x.id, x.payload]));
-  for (const { id: eventId, payload: e } of closed) {
-    const eventCases = new Set(e.cases ?? []);
-    const eventName = e.name || eventId;
+  for (const { id: eventId, payload: e } of withReturns) {
     for (const r of e.palletReturns ?? []) {
       if (r.kind !== 'missing') continue;
       const it = itemById.get(r.itemId);
@@ -398,8 +401,12 @@ export function buildConditionReport(items: ItemEntry[], events: EventEntry[]): 
       const price = it ? unitLossPrice(it) : 0;
       shrinkUnits += qty;
       shrinkDollars += qty * price;
-      shrink.push({ itemName: it ? itemName(r.itemId, it) : r.itemName, qty, eventName, reason: 'Signed missing (pallet)', dollarsLost: qty * price });
+      shrink.push({ itemName: it ? itemName(r.itemId, it) : r.itemName, qty, eventName: e.name || eventId, reason: 'Signed missing (pallet)', dollarsLost: qty * price });
     }
+  }
+  for (const { id: eventId, payload: e } of closed) {
+    const eventCases = new Set(e.cases ?? []);
+    const eventName = e.name || eventId;
     for (const { id, payload: it } of items) {
       const price = unitLossPrice(it);
       if (it.tracking === 'serial') {

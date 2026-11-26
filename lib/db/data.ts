@@ -19,6 +19,15 @@ export async function getEvents(): Promise<EventDoc[]> {
     .toArray();
 }
 
+/** Soft-deleted events that still carry retained pallet losses (Condition & Loss keeps counting them). */
+export async function getDeletedEventsWithPalletReturns(): Promise<EventDoc[]> {
+  const db = await getDb();
+  return db
+    .collection<EventDoc>('events')
+    .find({ deletedAt: { $ne: null }, 'payload.palletReturns.0': { $exists: true } })
+    .toArray();
+}
+
 export async function getEvent(id: string): Promise<EventDoc | null> {
   const db = await getDb();
   return db.collection<EventDoc>('events').findOne({ _id: id, ...NOT_DELETED });

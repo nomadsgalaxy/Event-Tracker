@@ -29,12 +29,14 @@ async function main() {
   const inv = () => db.collection('inventory').find({}).toArray().then((d) => d.map((x: any) => x.payload));
   const ev = async (id: string) => (await db.collection('events').findOne({ _id: id as any }))!.payload as any;
   // Exact stock and Condition & Loss totals, with the report built the way /reports builds it (deleted
-  // events left out). Bulk: "stockTotal/inStorage". Serial: "loadable/units", where loadable means in
+  // events contribute only their retained pallet losses). Bulk: "stockTotal/inStorage". Serial: "loadable/units", where loadable means in
   // storage and not out of service. Loss: per item "damaged/missing", plus that show's closed-event shrink.
   const totals = async (ids: string[], show: string) => {
     const all = await inv();
+    const entries = (docs: any[]) => docs.map((d: any) => ({ id: d._id, payload: d.payload })) as any;
     const evDocs = await db.collection('events').find(NOT_DELETED as any).toArray();
-    const report = buildConditionReport(all.map((p: any) => ({ id: p.id, payload: p })) as any, evDocs.map((d: any) => ({ id: d._id, payload: d.payload })) as any);
+    const deletedDocs = await db.collection('events').find({ deletedAt: { $ne: null }, 'payload.palletReturns.0': { $exists: true } }).toArray();
+    const report = buildConditionReport(all.map((p: any) => ({ id: p.id, payload: p })) as any, entries(evDocs), entries(deletedDocs));
     const stock: Record<string, string> = {};
     const loss: Record<string, string> = {};
     for (const id of ids) {
@@ -262,8 +264,7 @@ async function main() {
   assert.equal(seven.reduce((n, r) => n + r.dollarsLost, 0), 300 + 3 * 10);
 
   // Closing again (state edit and close request), reopening and closing, or deleting changes nothing
-  // and records nothing twice. Reopened, the show isn't closed, so its shrink leaves the report until
-  // it closes again; per-item loss and stock stay put.
+  // and records nothing twice. Reopened or deleted, the show keeps its losses on Condition & Loss.
   await saveEvent({ id: e7, patch: { state: 'closed' } as any, actorEmail: actor.email, actorRole: role });
   assert.deepEqual(await lossState(), afterClose);
   assert.deepEqual(await totals(lossIds, 'seven'), closedTotals, 'repeat close (state edit)');
@@ -271,7 +272,7 @@ async function main() {
   assert.deepEqual(await lossState(), afterClose);
   assert.deepEqual(await totals(lossIds, 'seven'), closedTotals, 'repeat close request');
   await saveEvent({ id: e7, patch: { state: 'unpacking' } as any, actorEmail: actor.email, actorRole: role });
-  assert.deepEqual(await totals(lossIds, 'seven'), { ...closedTotals, shrinkUnits: 0, shrinkDollars: 0 }, 'reopened');
+  assert.deepEqual(await totals(lossIds, 'seven'), closedTotals, 'reopened keeps its losses');
   await saveEvent({ id: e7, patch: { state: 'closed' } as any, actorEmail: actor.email, actorRole: role });
   assert.deepEqual(await lossState(), afterClose);
   assert.deepEqual(await totals(lossIds, 'seven'), closedTotals, 'reopen + close');
@@ -279,9 +280,7 @@ async function main() {
   assert.deepEqual(await lossState(), afterClose);
   await softDeleteEvent({ id: e7, actorEmail: actor.email, actorRole: role });
   assert.deepEqual(await lossState(), afterClose);
-  // Deleted, the show drops out of /reports like every deleted event, so its pallet losses leave the
-  // report too (they're still on the soft-deleted doc). Stock stays where close left it.
-  assert.deepEqual(await totals(lossIds, 'seven'), { ...closedTotals, loss: { cam: '0/0', tape: '0/0', cord: '0/0', mat: '0/0' }, shrinkUnits: 0, shrinkDollars: 0 }, 'deleted');
+  assert.deepEqual(await totals(lossIds, 'seven'), closedTotals, 'deleted keeps its losses');
 
   // Two releases at once (a double-clicked close, or close + delete) record the loss once.
   for (const race of ['close', 'delete'] as const) {
