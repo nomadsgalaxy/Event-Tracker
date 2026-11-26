@@ -3748,7 +3748,7 @@ const SPENT_KINDS: ReadonlySet<string> = new Set(['consumed', 'sold', 'missing']
  * (missing ones out of service, damaged ones flagged, so neither can be loaded again).
  * Anything signed missing/damaged/consumed/sold is appended to event.palletReturns first, since the
  * rows that carried it are gone afterwards (the shrinkage report reads it). A second run finds no
- * pallet rows left, so it can't record twice.
+ * pallet rows left, and two runs at once claim each item on its updatedAt, so neither records twice.
  */
 async function releasePalletItems(event: EventPayload): Promise<number> {
   const palletIds = new Set((event.pallets || []).map((p) => p && p.id).filter(Boolean) as string[]);
@@ -3756,9 +3756,8 @@ async function releasePalletItems(event: EventPayload): Promise<number> {
   const evId = String(event.id);
   const show = event.name || evId;
   const inv = (await getDb()).collection<InventoryDoc>('inventory');
-  const docs = await inv
-    .find({ ...NOT_DELETED, $or: [{ 'payload.distribution.palletId': { $in: [...palletIds] } }, { 'payload.units.location': { $in: [...palletIds] } }] })
-    .toArray();
+  const onPallets = { $or: [{ 'payload.distribution.palletId': { $in: [...palletIds] } }, { 'payload.units.location': { $in: [...palletIds] } }] };
+  const docs = await inv.find({ $and: [NOT_DELETED, onPallets] }).toArray();
   const now = Date.now();
   const returns: PalletReturnRecord[] = [];
   const isLoss = (k: string | null | undefined): k is PalletReturnRecord['kind'] =>
@@ -3773,9 +3772,11 @@ async function releasePalletItems(event: EventPayload): Promise<number> {
     flaggedBy: 'Pallet release',
     status: 'open',
   });
-  for (const doc of docs) {
+  const releaseDoc = (doc: InventoryDoc) => {
     const item = doc.payload || {};
-    const set: Record<string, unknown> = { updatedAt: now };
+    const returns: PalletReturnRecord[] = [];
+    // Strictly newer than what we read, so a racing release's updatedAt guard can't still match.
+    const set: Record<string, unknown> = { updatedAt: Math.max(now, (doc.updatedAt ?? 0) + 1) };
     if (itemIsSerial(item)) {
       // Missing or damaged units come back flagged and out of service, so they can't be loaded again
       // until someone resolves them.
@@ -3813,7 +3814,22 @@ async function releasePalletItems(event: EventPayload): Promise<number> {
         set['payload.flags'] = [...(item.flags || []), flag('general', `${damaged} returned damaged from ${show}, taken off stock. Add them back once repaired.`)];
       }
     }
-    await inv.updateOne({ _id: doc._id, ...NOT_DELETED }, { $set: set });
+    return { set, returns };
+  };
+  for (const first of docs) {
+    // Claim each item on its updatedAt, so two releases racing (a double-clicked close, close + delete)
+    // can't both record the same loss. Losing the race means re-reading: if the pallet rows are gone,
+    // the other release already did the work.
+    let doc: InventoryDoc | null = first;
+    for (let tries = 0; doc && tries < 5; tries++) {
+      const r = releaseDoc(doc);
+      const res = await inv.updateOne({ _id: doc._id, updatedAt: doc.updatedAt ?? null, ...NOT_DELETED } as any, { $set: r.set });
+      if (res.matchedCount) {
+        returns.push(...r.returns);
+        break;
+      }
+      doc = await inv.findOne({ _id: doc._id, $and: [NOT_DELETED, onPallets] });
+    }
   }
   if (returns.length) {
     await (await getDb()).collection<EventDoc>('events').updateOne({ _id: evId }, { $push: { 'payload.palletReturns': { $each: returns } } });
