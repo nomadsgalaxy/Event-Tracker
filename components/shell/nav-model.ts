@@ -62,12 +62,13 @@ export const PRIMARY_NAV: readonly NavItem[] = [
 
 /**
  * USER_MENU_NAV — the destinations reachable ONLY from the avatar dropdown, never the primary nav
- * (Account & Preferences, Activity log). Log Off is rendered separately (it calls a Server Action,
+ * (Account & Preferences, Activity log, Help). Log Off is rendered separately (it calls a Server Action,
  * not a link). Kept here so the "menu-only" set is declared in one place alongside PRIMARY_NAV.
  */
 export const USER_MENU_NAV = [
   { id: 'account', href: '/account', label: 'Account & Preferences' },
   { id: 'activity', href: '/activity', label: 'Activity log' },
+  { id: 'help', href: '/help', label: 'Help' },
 ] as const;
 
 /**
